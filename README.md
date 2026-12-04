@@ -6,8 +6,8 @@ A command-line wrapper around MSBuild for Delphi projects that produces structur
 
 1. Runs PreBuild events from the `.dproj` (if defined)
 2. Invokes MSBuild via RAD Studio's `rsvars.bat` to compile a `.dproj` project
-3. Runs PostBuild events (if defined, only on successful compilation)
-4. Parses the compiler output (errors, warnings, hints)
+3. Runs PostBuild events (if defined, only after a pass — `ok`/`hints`/`warnings` — and never in workspace or `--test` mode; a defined event that does not run is reported as `skipped` with its reason)
+4. Parses the compiler output (errors, warnings, hints) and MSBuild task errors (`MSBnnnn`); a failed MSBuild run is never reported as a pass
 5. Enriches each issue with source code context around the error line
 6. Optionally looks up undeclared identifiers and missing files
 7. Outputs everything as a single JSON object to stdout
@@ -20,24 +20,28 @@ delphi-compiler.exe <project.dproj> [options]
 
 The project path can be either Windows (`W:\path\project.dproj`) or Linux/WSL (`/mnt/w/path/project.dproj`) format.
 
+Options and the project path may appear **in any order**, and an argument that is not recognized is an error (`invalid`, exit 2) — never silently ignored. `--version` and `--help` are informational in **any** position: they print and exit 0 without compiling.
+
 ### Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--config=Debug\|Release` | `Debug` | Build configuration |
 | `--platform=Win32\|Win64\|Linux64` | `Win32` | Target platform. **(local)** For any other platform (Android64, ...) use `--property=Platform=X`. |
-| `--test` | off | Compile to a temp folder (don't overwrite existing output). **(local)** The folder is `<EXE folder>\Temp\TestBuilds\<PID>`; folders older than one day are deleted at the start of the next `--test` run. |
+| `--test` | off | Compile to a per-process temp folder, DCUs included (don't overwrite existing output); the PostBuild event is not run. **(local)** The folder is `<EXE folder>\Temp\TestBuilds\<PID>`, not upstream's `W:\temp\compilar\<PID>`; folders older than one day are deleted at the start of the next `--test` run. |
 | `--max-errors=N` | `3` | Max errors to include in output (1-10) |
 | `--context-lines=N` | `5` | Lines of source context around each error (0-20) |
 | `--raw` | off | Echo raw MSBuild output to stderr |
 | `--full` | off | List warning/hint items in `issues` too (default: error items only; warnings/hints stay as counters plus `issues_omitted`) |
 | `--wsl` | off | Output file paths in Linux format (`/mnt/x/...`) |
-| `--version` | — | As sole/first argument: print `{"tool": "delphi-compiler", "version": "..."}` and exit 0 (no compile). Every JSON output also carries a `version` field. The local EXE has no version resource (its `FileVersion` is empty, checked 2026-10-30), so `--version` is the only way to read the version. |
+| `--version` | — | In **any** position: print `{"tool": "delphi-compiler", "version": "...", "cmx_ws_contract": N}` and exit 0 (no compile). Every JSON output also carries a `version` field. **(local)** The local EXE has no version resource, so `--version` is the only way to read the version; `cmx_ws_contract` is `0`, which marks the local stand-in for `CmxWorkspace.Detect.pas`. |
+| `--help` | — | In **any** position: print usage, notes, exit codes and the option table as JSON, and exit 0 (no compile). |
 | `--property=Name=Value` | — | **(local)** Pass an arbitrary MSBuild property, forwarded as one quoted `/p:"Name=Value"`. Repeatable. The quoting keeps a value containing `;` inside ONE property, and `$(...)` still evaluates. Emitted last, so `--property=Config=PreRelease` overrides `--config` and `--property=Platform=Android64` overrides `--platform` (MSBuild: last `/p:` wins); the JSON `config` and `platform` fields then name the overriding value. |
 | `--define=SYMBOL` | — | **(local)** Shorthand for `--property=DCC_Define=SYMBOL;$(DCC_Define)`. Repeatable. Adds a conditional define without editing the `.dproj`. |
 
-> **This build is a local fork** of upstream v1.11, with the options marked *(local)* and other local changes.
+> **This build is a local fork** of upstream v1.16, with the options marked *(local)* and other local changes.
 > One change alters behaviour: the default MSBuild target stays `/t:rebuild` rather than upstream's `/t:build`.
+> Upstream v1.12+ needs `CmxWorkspace.Detect.pas` from the author's private `cmx-slots` repository; this fork compiles a local stand-in of that unit, which always reports "no slot".
 > `--version` prints the local version, which is `COMPILER_VERSION` in `Compilar.Types.pas`.
 > `CHANGELOG.md` lists every local change (`1.11+gm.1` and later) and the reason for each.
 
@@ -109,20 +113,22 @@ delphi-compiler.exe W:\MyProject\MyProject.dproj --config=Release --max-errors=5
 | `ok` | Compiled successfully, no issues |
 | `hints` | Compiled successfully, only hints |
 | `warnings` | Compiled successfully, warnings present |
-| `error` | Compilation failed |
-| `output_locked` | **NOT a successful build.** The output binary was not rewritten (another process holds it), so the binary on disk does not match this compilation. `errors: 0` is meaningless here. Also printed on stderr. |
-| `build_failed` | **(local) NOT a successful build.** MSBuild exited non-zero without a single parseable compiler diagnostic — the compiler usually never ran (malformed `.dproj`, `MSB3191`, a Clean abort with no binary present). `errors: 0` means "nothing to count", not "code is clean". `output_message` says which of the three cases it was. Also printed on stderr. |
+| `error` | Compilation or an MSBuild task failed (issue code `MSBnnnn`). **(local)** Upstream's `MSBUILD_EXIT` issue does not exist here: that case is `build_failed`. |
+| `output_locked` | Output binary locked by another process: NOT compiled (`errors` is 0, or 1 for the `MSB3061` naming the locked file). Also printed on stderr. |
+| `build_failed` | **(local) NOT a successful build.** MSBuild exited non-zero and no error line explains it: a timeout kill, a custom `<Error>` without an `MSBnnnn` code, an unrecognised format. `errors: 0` means "nothing to count", not "code is clean". `output_message` says which case it was. Also printed on stderr. Exit code 1. |
 | `prebuild_error` | PreBuild event failed (compilation not attempted) |
+| `postbuild_error` | Sources compiled, but the `.dproj` PostBuild event failed (exit 1: the declared build did not complete) |
 | `invalid` | Bad command-line arguments |
 | `internal_error` | Unexpected failure (MSBuild not found, etc.) |
 
-### Details proven from the source (local fork, checked 2026-10-03)
+### Details proven from the source (local fork)
 
-- **`output` appears only when the binary file exists on disk.** `output_stale` is printed only under it. `output_message` is printed on its own, so it also appears when no binary exists (a first build, a malformed `.dproj`). Source: `Compilar.ProjectInfo.pas`:171-178 and :197-214 (`FileExists` before the path is returned), `Compilar.Output.pas`:182-194.
-- **Timeout: 5 minutes, then exit code -2.** `MSBUILD_TIMEOUT_MS = 300000` (`Compilar.MSBuild.pas`:34). After it, the tool kills the process it started (`cmd.exe /c ... MSBuild.exe ...`, :221), adds `[TIMEOUT: Process killed after 300 seconds]` to the output and sets the exit code to -2 (:309-313). With no compiler error parsed, that becomes `build_failed` with the timeout text in `output_message` (`delphi-compiler.dpr`:82, :221-223).
-- **The severity word decides the issue type, not the code.** The parser accepts any `[A-Z]\d+` code after `Fatal`, `Error`, `Warning` or `Hint` (`Compilar.Parser.pas`:41); the word sets the type, and an unknown word counts as an error (:150-160). So a warning that MSBuild promotes to `error W1000:` counts as an error, never as a warning.
-- **How `output_message` tells the three `build_failed` cases apart** (`delphi-compiler.dpr`:212-236), in this order: exit code -2 = timeout kill; else an existing, fresh binary (`output` set, not stale) = compile and link worked and a later MSBuild step failed; else = the compiler never ran.
-- **A CR+LF line end counts as one line break** when the tool splits MSBuild's output (`delphi-compiler.dpr`:55, `Split([sLineBreak, #10])`): `TStringHelper.IndexOfAny` takes the earliest match (`c:\Delphi\Delphi 13\source\rtl\sys\System.SysUtils.pas`:31596), and CR+LF starts one character before its LF.
+- **`output` appears only when the binary file exists on disk.** `output_stale` is printed only under it. `output_message` is printed on its own, so it also appears when no binary exists. Source: `TProjectInfo.FindOutputFile` in `Compilar.ProjectInfo.pas` (`FileExists` before the path is returned), `TJSONOutput.Generate` in `Compilar.Output.pas`.
+- **Timeout: 5 minutes, then exit code -2.** `MSBUILD_TIMEOUT_MS = 300000` in `Compilar.MSBuild.pas`. After it, the tool kills the process it started, adds `[TIMEOUT: Process killed after 300 seconds]` to the output and sets the exit code to -2. With no error line parsed, that becomes `build_failed` with the timeout text in `output_message` (`MSBUILD_KILLED_EXIT` in `delphi-compiler.dpr`).
+- **The severity word decides the issue type, not the code.** The parser accepts any `[A-Z]\d+` code after `Fatal`, `Error`, `Warning` or `Hint` (`COMPILER_MSG_PATTERN` in `Compilar.Parser.pas`); the word sets the type, and an unknown word counts as an error. So a warning that MSBuild promotes to `error W1000:` counts as an error, never as a warning.
+- **How `output_message` tells the three `build_failed` cases apart** (step 7b2 in `delphi-compiler.dpr`), in this order: exit code -2 = timeout kill; else an existing, fresh binary (`output` set, not stale) = compile and link worked and a later MSBuild step failed; else = the compiler never ran.
+- **Two distinct warnings on one line are both counted.** The duplicate filter keys a compiler diagnostic on file + line + code + message (upstream: without the message). An `MSBnnnn` error keeps upstream's key without the message, because its continuation lines repeat origin and code and are recognised by that key.
+- **A CR+LF line end counts as one line break** when the tool splits MSBuild's output (`FirstMSBuildErrorLine` in `delphi-compiler.dpr`, `Split([sLineBreak, #10])`): `TStringHelper.IndexOfAny` takes the earliest match (`c:\Delphi\Delphi 13\source\rtl\sys\System.SysUtils.pas`), and CR+LF starts one character before its LF.
 
 ## Configuration
 
@@ -179,6 +185,7 @@ msbuild delphi-compiler.dproj /p:Config=Release /p:Platform=Win32
 
 ```
 delphi-compiler.dpr           Main project file
+CmxWorkspace.Detect.pas       (local) Stand-in for the private cmx-slots unit: always "no slot"
 Compilar.Args.pas             Command-line argument parsing
 Compilar.Config.pas           Configuration (.env, registry, auto-detection)
 Compilar.Context.pas          Source code context extraction for errors
