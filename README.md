@@ -22,6 +22,27 @@ The project path can be either Windows (`W:\path\project.dproj`) or Linux/WSL (`
 
 Options and the project path may appear **in any order**, and an argument that is not recognized is an error (`invalid`, exit 2) — never silently ignored. `--version` and `--help` are informational in **any** position: they print and exit 0 without compiling.
 
+### Local changes (this fork, compared to upstream v1.16)
+
+Each change, its reason and its test are in `CHANGELOG.md`, under the `+gm.N` versions.
+
+| Change | Since | What it does |
+|--------|-------|--------------|
+| `--property=Name=Value` | `1.11+gm.1` | Passes any MSBuild property, as one quoted `/p:"Name=Value"`, last on the command line. |
+| `--define=SYMBOL` | `1.11+gm.1` | Adds a conditional define without editing the `.dproj`. |
+| Default target `/t:rebuild` | `1.11+gm.1` | Upstream uses `/t:build`. An incremental build may skip a DCU when only the defines changed, and then report a false pass. |
+| Status `build_failed` | `1.11+gm.1` | MSBuild failed and no error line explains it. Upstream reports this as `error` with an `MSBUILD_EXIT` issue. `output_message` tells apart: timeout kill, compiled-then-a-later-step-failed, compiler never ran. Exit code 1. |
+| `output_message` on its own | `1.11+gm.1` | Printed also when no binary exists, not only under `output`. |
+| `--test` folder beside the EXE | `1.11+gm.1`, `gm.4` | `<EXE folder>\Temp\TestBuilds\<PID>` instead of upstream's `W:\temp\compilar\<PID>`, which fails with `MSB3191` on a PC without a `W:` drive (upstream issue 4, still open). Folders older than one day are deleted at the next `--test` run. |
+| `/p:ProductVersion` supplied | `1.11+gm.2` | Read from the Delphi install, so `$(ProductVersion)` in an output path matches the IDE (`37.0_Win32_Debug`, not `_Win32_Debug`). |
+| Platform `Linux64` | `1.11+gm.3` | Accepted by `--platform` and as a positional keyword; the output name has no extension. |
+| `--property=Config=X` / `Platform=X` reported | `1.11+gm.3`, `gm.5` | The JSON `config` and `platform`, the build-event lookup and the output-age check use the value MSBuild really built. |
+| Output check per platform | `1.11+gm.5` | A bare `.dpr` name on the dcc line means the project folder; a `DeployFile` entry counts only for the built platform; on platforms other than Win32/Win64/Linux64 no file of another platform is checked. Fixes a false `output_locked`. |
+| Duplicate filter keeps distinct warnings | `1.11+gm.6`, `1.16+gm.1` | Two different warnings with the same file, line and code are both counted (49 W1033 on one `.dpk` line). `MSBnnnn` errors keep upstream's key, so their continuation lines still join. |
+| `CmxWorkspace.Detect.pas` stand-in | `1.16+gm.1` | Upstream v1.12+ compiles in a unit from the author's private `cmx-slots` repository. The local stand-in always reports "no slot"; `--workspace=ROOT` still works. `--version` shows `cmx_ws_contract: 0`. |
+| `--help` lists the local options | `1.16+gm.1` | Also names `build_failed` in the exit codes. |
+| Version `<upstream>+gm.N` | `1.11+gm.1` | `--version` tells the local build apart from upstream. |
+
 ### Options
 
 | Option | Default | Description |
