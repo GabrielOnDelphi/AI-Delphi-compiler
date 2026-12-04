@@ -1,4 +1,4 @@
-program DelphiCompiler;
+﻿program DelphiCompiler;
 
 {$APPTYPE CONSOLE}
 
@@ -8,6 +8,7 @@ uses
   Winapi.Windows,
   System.SysUtils,
   System.Diagnostics,
+  CmxWorkspace.Detect in 'CmxWorkspace.Detect.pas',  // LOCAL FORK: stand-in, upstream uses a private repo ('..\..\cmx-slots\lib\')
   Compilar.Types in 'Compilar.Types.pas',
   Compilar.Args in 'Compilar.Args.pas',
   Compilar.Config in 'Compilar.Config.pas',
@@ -41,10 +42,10 @@ uses
     WriteFile(Handle, Bytes[0], Length(Bytes), Written, nil);
   end;
 
-  /// First MSBuild-level error line in the raw output, trimmed, or '' when there is none.
-  /// Used only to explain a 'build_failed' result. These lines carry an MSB#### code
-  /// (e.g. "error MSB3061: Unable to delete file ...") and are NOT produced by the Delphi
-  /// compiler, so TOutputParser does not recognise them and they never reach Issues[].
+  /// LOCAL FORK. First error-looking line in the raw output, trimmed, or '' when there is none.
+  /// Used only to explain a 'build_failed' result. Since v1.14 TOutputParser turns every
+  /// "error MSBnnnn" line into an issue, so build_failed is reached only when no line was
+  /// recognised; this looser match (any ": error ") still finds a custom <Error> line.
   function FirstMSBuildErrorLine(const AOutput: string): string;
   const
     MaxLen = 500;   // MSBuild can echo enormous lines; this goes into JSON.
@@ -69,10 +70,25 @@ uses
   /// A real pass. Every OTHER status (error, output_locked, build_failed, ...) can and
   /// often does carry "errors": 0 without a trustworthy binary behind it, so success
   /// must never be inferred from the error count. Single definition on purpose - the
-  /// rule is applied in three places below and they must not drift apart.
+  /// rule is applied in several places below and they must not drift apart (v1.9 contract).
   function IsPassStatus(const AStatus: string): Boolean;
   begin
     Result := (AStatus = 'ok') or (AStatus = 'hints') or (AStatus = 'warnings');
+  end;
+
+  // True when every error is an MSBuild file-lock error (vacuously True with
+  // none): those EXPLAIN a stale output as output_locked instead of turning it
+  // into a plain "error" (v1.14).
+  function OnlyFileLockErrors(const AResult: TCompileResult): Boolean;
+  var
+    Issue: TCompileIssue;
+  begin
+    if AResult.Truncated then
+      Exit(False);
+    for Issue in AResult.Issues do
+      if (Issue.IssueType in [itError, itFatal]) and not IsFileLockMSBuildCode(Issue.Code) then
+        Exit(False);
+    Result := True;
   end;
 
 const
@@ -102,18 +118,30 @@ var
 begin
 
   try
-    // 0. Version query (exclusive first-arg mode): tool identity, no compile.
-    if (ParamCount >= 1) and SameText(ParamStr(1), '--version') then
-    begin
-      WriteStdout(TJSONOutput.Version);
-      ExitCode := 0;
-      Exit;
+    // 0. Informational flags (--version / --help) win from ANY position and
+    //    never compile (v1.12): asking a tool what it is must not depend on
+    //    where the question sits on the command line.
+    case TArgsParser.DetectInfoRequest of
+      irVersion:
+        begin
+          WriteStdout(TJSONOutput.Version);
+          ExitCode := 0;
+          Exit;
+        end;
+      irHelp:
+        begin
+          WriteStdout(TJSONOutput.Help);
+          ExitCode := 0;
+          Exit;
+        end;
     end;
 
     // 1. Parse command line arguments
     if not TArgsParser.Parse(Args, ParseError) then
     begin
-      WriteStdout(TJSONOutput.Invalid(ParseError));
+      // Args.WsFailure is filled only when the CAUSE is the workspace ladder;
+      // an ordinary argument error emits the historical shape unchanged.
+      WriteStdout(TJSONOutput.Invalid(ParseError, Args.WsFailure));
       ExitCode := 2;
       Exit;
     end;
@@ -186,30 +214,31 @@ begin
         if OutputFileTime < CompileStartTime then
         begin
           Result.OutputStale := True;
-          Result.OutputMessage := 'NOT A SUCCESSFUL BUILD. The output binary was NOT rewritten by this run (most likely locked by another process: with /t:rebuild the Clean step aborts before compiling; with the default /t:build the linker cannot rewrite the locked file). "errors":0 here is meaningless. Close the process holding the output (or free the file) and recompile to get a real result.';
+          Result.OutputMessage := 'NOT A SUCCESSFUL BUILD. The output binary was NOT rewritten by this run (most likely locked by another process: with /t:rebuild the Clean step aborts before compiling; with the default /t:build the linker cannot rewrite the locked file). "errors" here says nothing about the sources. Close the process holding the output (or free the file) and recompile to get a real result.';
           // NOT a success: a locked output means the binary on disk does not
           // correspond to this compilation. Flag it distinctly, but callers must
-          // NOT read output_locked as a clean compile: errors=0 here means
-          // "output not produced", not "compiled with no errors".
-          if Result.ErrorCount = 0 then
+          // NOT read output_locked as a clean compile: the sources were not
+          // compiled. MSBuild's own "unable to delete/copy" errors (MSB3061...)
+          // are the lock, not a competing diagnosis.
+          if OnlyFileLockErrors(Result) then
             Result.Status := 'output_locked';
         end;
       end;
     end;
 
-    // 7b2. MSBuild failed, produced no parseable compiler diagnostic, and the status
-    // computed above is STILL a pass. That combination is the deceptive one: the issue
-    // parser only recognises DCC diagnostics (E####/W####/H####), so an MSBuild-level
-    // failure such as
-    //   error MSB3061: Unable to delete file "Foo.exe". Access to the path ... is denied.
-    // leaves ErrorCount at 0 - not because the code is clean, but because there was
-    // nothing to count. Step 9 would then map 'ok' to exit code 0 and certify a build
-    // that never happened. Reachable whenever no output binary exists to make step 7b
-    // fire: the first build of a project, a malformed .dproj (MSB4025), a failed --test.
+    // 7b2. MSBuild failed and the status computed above is STILL a pass: no error line
+    // explains the failure (timeout kill, a custom <Error> without an MSBnnnn code, an
+    // unrecognised format). Since v1.14 the parser turns "error MSBnnnn" lines into issues,
+    // so MSB3061/MSB3191/MSB4025 already give 'error' and never get here.
+    // LOCAL FORK: upstream v1.14 reports this case as status 'error' plus a synthetic
+    // MSBUILD_EXIT issue. We keep our older 'build_failed' status (since 1.11+gm.1), which
+    // the light-compiler agent knows, with an output_message that tells the three cases
+    // apart. Both keep exit code 1. Only one of the two blocks can exist: each one makes
+    // the other unreachable.
     // Deliberately does NOT touch 'output_locked' (or any other non-pass status): 7b
     // already diagnosed that case correctly and step 7e prints a stderr warning keyed
     // on it, which overriding the status here would silently switch off.
-    if (MSBuildExitCode <> 0) and (Result.ErrorCount = 0) and IsPassStatus(Result.Status) then
+    if (MSBuildExitCode <> 0) and IsPassStatus(Result.Status) then
     begin
       Result.Status := 'build_failed';
       MSBuildFailLine := FirstMSBuildErrorLine(MSBuildOutput);
@@ -236,26 +265,57 @@ begin
           ' without reporting any compiler error, so the compiler did not run and NOTHING was compiled.' +
           ' Do NOT read this as a successful build.';
 
-      if MSBuildFailLine <> '' then
-        Result.OutputMessage := Result.OutputMessage + ' First MSBuild error: ' + MSBuildFailLine;
       // MSB3061 = Clean could not delete the output binary, i.e. it is still running.
       if Pos('MSB3061', MSBuildFailLine) > 0 then
         Result.OutputMessage := Result.OutputMessage +
           ' The output binary is locked by a running process - close it and recompile.';
+      Result.OutputMessage := Result.OutputMessage + ' Rerun with --raw to see the MSBuild output.';
+      // Last, because the quoted line has no closing full stop of its own
+      if MSBuildFailLine <> '' then
+        Result.OutputMessage := Result.OutputMessage + ' First MSBuild error: ' + MSBuildFailLine;
     end;
 
     // 7c. Store PreBuild event info
     if not LPreBuildCmd.IsEmpty then
       Result.PreBuildEvent := LEventResult;
 
-    // 7d. Run PostBuild event - only after a REAL pass. Gating on ErrorCount alone let
-    // the event run against a stale binary: output_locked and build_failed both carry
-    // errors:0 without having produced one, so a signing / patching / deploy step would
-    // silently operate on the PREVIOUS build's output and report success.
-    if (not LPostBuildCmd.IsEmpty) and IsPassStatus(Result.Status) then
+    // 7d. PostBuild event (v1.13). Runs only after a REAL pass: keying on
+    //     ErrorCount = 0 let it run on output_locked and deploy a binary this
+    //     run never wrote. A defined event that does not run is reported as
+    //     skipped with its reason, never silently dropped.
+    if not LPostBuildCmd.IsEmpty then
     begin
-      LEventResult := TBuildEvents.Execute(LPostBuildCmd, LProjectDir);
-      Result.PostBuildEvent := LEventResult;
+      Result.PostBuildEvent.Command := LPostBuildCmd;
+      if not IsPassStatus(Result.Status) then
+      begin
+        Result.PostBuildEvent.Skipped := True;
+        Result.PostBuildEvent.SkipReason := 'compilation did not pass (status=' + Result.Status + ')';
+      end
+      else if Args.WorkspaceRoot <> '' then
+      begin
+        // Slot build: outputs are redirected under ROOT\out, but the event was
+        // written for the canonical tree (absolute W:\ paths, $(...) macros this
+        // tool does not expand). Running it would fail or copy a slot binary
+        // into the canonical tree; cmx-workspace build suppresses it as well.
+        Result.PostBuildEvent.Skipped := True;
+        Result.PostBuildEvent.SkipReason := 'workspace mode: outputs are redirected under the slot and the event targets the canonical tree';
+      end
+      else if Args.TestMode then
+      begin
+        // --test compiles to a scratch folder precisely so the real output is
+        // untouched; a deploy step would copy the scratch binary or fail (v1.14).
+        Result.PostBuildEvent.Skipped := True;
+        Result.PostBuildEvent.SkipReason := 'test mode: outputs are redirected to a scratch folder and the event targets the real output';
+      end
+      else
+      begin
+        LEventResult := TBuildEvents.Execute(LPostBuildCmd, LProjectDir);
+        Result.PostBuildEvent := LEventResult;
+        // The binary compiled, but the build the .dproj declares did not
+        // complete (typically a deploy copy): not a pass.
+        if not LEventResult.Success then
+          Result.Status := 'postbuild_error';
+      end;
     end;
 
     // 7e. Loud stderr line for the deceptive zero-error non-build (output_locked).
@@ -263,7 +323,9 @@ begin
     //     the error count; that hides output_locked (errors:0 but NOTHING compiled).
     //     stderr is not consumed by a stdout-only pipe, so this survives the pattern.
     if Result.Status = 'output_locked' then
-      WriteStderr('[delphi-compiler] NOT A BUILD (status=output_locked): output binary locked by another process; MSBuild /t:rebuild Clean aborted before compiling, so NOTHING was compiled. "errors":0 is meaningless here. Free the lock (close the running app) and recompile.');
+      WriteStderr('[delphi-compiler] NOT A BUILD (status=output_locked): output binary locked by another process; MSBuild /t:rebuild Clean aborted before compiling, so NOTHING was compiled. "errors" says nothing about the sources here. Free the lock (close the running app) and recompile.')
+    else if Result.Status = 'postbuild_error' then
+      WriteStderr('[delphi-compiler] NOT A PASS (status=postbuild_error): the sources compiled but the .dproj PostBuild event failed (exit ' + IntToStr(Result.PostBuildEvent.ExitCode) + '). "errors":0 does not mean the build completed; see post_build_event in the JSON.');
 
     // Same reasoning as 7e, for the no-binary variant: build_failed also reports
     // "errors": 0, and stdout-only minimizers would show it as a clean build.
@@ -275,9 +337,9 @@ begin
 
     // 9. Deterministic process exit code (v1.9). A real pass is EXACTLY
     //    status in {ok, hints, warnings}; every other status (error,
-    //    output_locked, ...) reports errors:0 or not, but did NOT produce a
-    //    trustworthy binary. Callers key on the exit code (or on status),
-    //    never on the error count alone.
+    //    output_locked, build_failed, postbuild_error, ...) reports errors:0 or not,
+    //    but did NOT complete a trustworthy build. Callers key on the exit code (or
+    //    on status), never on the error count alone.
     if IsPassStatus(Result.Status) then
       ExitCode := 0
     else
