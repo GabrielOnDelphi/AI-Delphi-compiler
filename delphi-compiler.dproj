@@ -195,6 +195,7 @@
         <DelphiCompile Include="$(MainSource)">
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
+        <DCCReference Include="CmxWorkspace.Detect.pas"/>
         <DCCReference Include="Compilar.Types.pas"/>
         <DCCReference Include="Compilar.Args.pas"/>
         <DCCReference Include="Compilar.Config.pas"/>
