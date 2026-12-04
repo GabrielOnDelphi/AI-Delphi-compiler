@@ -2,3 +2,12 @@
 /ToDo
 delphi-compiler.exe
 Home.url
+
+# Private: local paths and internal notes (personal-data scan)
+/.claude
+/HandOver.md
+/CLAUDE.md
+/check-upstream-update.cmd
+/delphi-compiler.env
+/BUG-UNICODE-CODEPAGE.md
+/CHANGELOG.md
