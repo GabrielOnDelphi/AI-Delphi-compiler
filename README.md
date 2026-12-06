@@ -1,6 +1,8 @@
-﻿# delphi-compiler
+﻿<p align="center"><img src="logo.png" alt="delphi-compiler logo" width="160"></p>
 
-A command-line wrapper around MSBuild for Delphi projects that produces structured JSON output. Designed for integration with AI coding assistants and automated build pipelines.
+# delphi-compiler
+
+A wrapper around MSBuild for Delphi projects designed to make the compiler output easier to parse (faster Claude/wastes less tokens).
 
 ## What it does
 
@@ -221,4 +223,5 @@ Compilar.BuildEvents.pas      PreBuild/PostBuild event parsing and execution
 
 ## License
 
+Based on "Delphi compiler" JavierusTk.
 MIT with Commons Clause. See [LICENSE](LICENSE).
